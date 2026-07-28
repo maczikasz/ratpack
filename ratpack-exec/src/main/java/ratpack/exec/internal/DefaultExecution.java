@@ -46,7 +46,12 @@ public class DefaultExecution implements Execution {
 
   public final static Logger LOGGER = LoggerFactory.getLogger(Execution.class);
 
-  private ExecStream execStream;
+  private volatile ExecStream execStream;
+
+  @SuppressWarnings("unused")
+  private volatile int completed;
+  private static final AtomicIntegerFieldUpdater<DefaultExecution> COMPLETED_UPDATER =
+    AtomicIntegerFieldUpdater.newUpdater(DefaultExecution.class, "completed");
 
   private final Ref ref;
   private final ExecController controller;
@@ -150,7 +155,11 @@ public class DefaultExecution implements Execution {
   }
 
   public void error(Throwable throwable) {
-    execStream.error(throwable);
+    if (isBound()) {
+      execStream.error(throwable);
+    } else {
+      eventLoop.execute(() -> execStream.error(throwable));
+    }
     drain();
   }
 
@@ -274,7 +283,7 @@ public class DefaultExecution implements Execution {
       }
     }
 
-    if (execStream == TerminalExecStream.INSTANCE) {
+    if (execStream == TerminalExecStream.INSTANCE && COMPLETED_UPDATER.compareAndSet(this, 0, 1)) {
       try {
         onComplete.execute(this);
       } catch (Throwable e) {
@@ -538,8 +547,8 @@ public class DefaultExecution implements Execution {
     Action<? super Continuation> next;
     Action<? super Throwable> nextOnError;
 
-    Block resumer;
-    boolean resumed;
+    volatile Block resumer;
+    volatile boolean resumed;
 
     Queue<Block> segments;
 
