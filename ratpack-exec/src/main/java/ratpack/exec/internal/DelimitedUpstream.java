@@ -21,6 +21,7 @@ import ratpack.exec.OverlappingExecutionException;
 import ratpack.exec.Upstream;
 
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 public final class DelimitedUpstream<T> implements Upstream<T> {
 
@@ -54,6 +55,13 @@ public final class DelimitedUpstream<T> implements Upstream<T> {
     @SuppressWarnings("unused")
     volatile int fired;
 
+    @SuppressWarnings("rawtypes")
+    private static final AtomicReferenceFieldUpdater<DelimitedDownstream, StackTraceElement[]> FIRST_STACK_UPDATER =
+      AtomicReferenceFieldUpdater.newUpdater(DelimitedDownstream.class, StackTraceElement[].class, "firstFulfillmentStack");
+
+    @SuppressWarnings("unused")
+    volatile StackTraceElement[] firstFulfillmentStack;
+
     private final Continuation continuation;
     private final Downstream<? super T> downstream;
 
@@ -63,7 +71,14 @@ public final class DelimitedUpstream<T> implements Upstream<T> {
     }
 
     boolean fire() {
-      return FIRED_UPDATER.compareAndSet(this, 0, 1);
+      if (FIRED_UPDATER.compareAndSet(this, 0, 1)) {
+        // Capture the stack of the *first* fulfillment so that, if a second fulfillment
+        // is attempted (double-fulfillment race), the diagnostic exception logged below
+        // reveals the original caller fleet-wide.
+        FIRST_STACK_UPDATER.set(this, Thread.currentThread().getStackTrace());
+        return true;
+      }
+      return false;
     }
 
     @Override
@@ -71,7 +86,7 @@ public final class DelimitedUpstream<T> implements Upstream<T> {
       if (fire()) {
         continuation.resume(() -> downstream.error(throwable));
       } else {
-        DefaultExecution.LOGGER.error("", new OverlappingExecutionException("promise already fulfilled", throwable));
+        DefaultExecution.LOGGER.error("", new OverlappingExecutionException("promise already fulfilled", throwable, firstFulfillmentStack));
       }
     }
 
@@ -80,7 +95,7 @@ public final class DelimitedUpstream<T> implements Upstream<T> {
       if (fire()) {
         continuation.resume(() -> downstream.success(value));
       } else {
-        DefaultExecution.LOGGER.error("", new OverlappingExecutionException("promise already fulfilled"));
+        DefaultExecution.LOGGER.error("", new OverlappingExecutionException("promise already fulfilled", null, firstFulfillmentStack));
       }
     }
 
@@ -89,7 +104,7 @@ public final class DelimitedUpstream<T> implements Upstream<T> {
       if (fire()) {
         continuation.resume(downstream::complete);
       } else {
-        DefaultExecution.LOGGER.error("", new OverlappingExecutionException("promise already fulfilled"));
+        DefaultExecution.LOGGER.error("", new OverlappingExecutionException("promise already fulfilled", null, firstFulfillmentStack));
       }
     }
   }
